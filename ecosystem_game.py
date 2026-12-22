@@ -149,6 +149,9 @@ class EcosystemAdventure:
         # Headless mode: suppress input() and print(); collect output in messages.
         self.headless: bool = False
         self.messages: list[str] = []
+        # Set by spend() when an action can't be afforded, so the turn loop
+        # knows nothing happened and the year should not advance.
+        self.action_refused: bool = False
 
     @property
     def _long_history(self) -> bool:
@@ -202,6 +205,7 @@ class EcosystemAdventure:
             return True
         if self.budget < amount:
             self._log(f"🚫 Not enough budget. Need ${amount}, have ${self.budget}.")
+            self.action_refused = True
             return False
         self.budget -= amount
         return True
@@ -417,8 +421,9 @@ class EcosystemAdventure:
         choice = input("\nWhat would you like to do? ").strip()
         if choice in actions:
             _, handler, advances = actions[choice]
+            self.action_refused = False
             handler()
-            return advances and not self.game_over
+            return advances and not self.game_over and not self.action_refused
 
         self._log("Invalid choice. Please try again.")
         self.pause()
@@ -794,11 +799,11 @@ class EcosystemAdventure:
             biomass_d = random.uniform(15, 30)
             self._log("Rotational grazing succeeded brilliantly!")
             self._log(f"  Cover +{grass_d:.1f}%, diversity +{div_d:.1f}%, "
-                  f"function +{eco_d:.1f}%, biomass −{biomass_d:.1f}%.")
+                  f"productivity +{eco_d:.1f}%, biomass −{biomass_d:.1f}%.")
             self.grass_cover = self.clamp(self.grass_cover + grass_d)
             self.grass_diversity = self.clamp(self.grass_diversity + div_d)
             self.grass_biomass = self.clamp(self.grass_biomass - biomass_d)
-            self.ecosystem_function = self.clamp(self.ecosystem_function + eco_d)
+            self.fn_productivity += eco_d
             if self.invasive_species and random.random() < 0.3:
                 target = random.choice(self.invasive_species)
                 target.strength *= 0.7
@@ -810,19 +815,21 @@ class EcosystemAdventure:
             eco_d = random.uniform(3, 10)
             self._log("Rotational grazing is working as expected.")
             self._log(f"  Cover +{grass_d:.1f}%, diversity +{div_d:.1f}%, "
-                  f"function +{eco_d:.1f}%.")
+                  f"productivity +{eco_d:.1f}%.")
             self.grass_cover = self.clamp(self.grass_cover + grass_d)
             self.grass_diversity = self.clamp(self.grass_diversity + div_d)
-            self.ecosystem_function = self.clamp(self.ecosystem_function + eco_d)
+            self.fn_productivity += eco_d
         else:
             self.grazing_pressure = 45
             self._log("Rotational grazing faces implementation challenges.")
             if self.grass_biomass < 25:
                 self._log("  Insufficient biomass — there isn't enough to redistribute.")
             self.grass_cover = self.clamp(self.grass_cover + random.uniform(-5, 5))
-            self.ecosystem_function = self.clamp(
-                self.ecosystem_function + random.uniform(-5, 8)
-            )
+            self.fn_productivity += random.uniform(-5, 8)
+
+        # ecosystem_function is derived from the sub-functions, so gains must be
+        # applied there; anything written to it directly is lost on recompute.
+        self._recompute_ecosystem_function()
 
     def remove_shrubs(self, choice: Optional[int] = None) -> None:
         if choice is None:

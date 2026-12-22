@@ -219,8 +219,8 @@ game: EcosystemAdventure | None = st.session_state.game
 
 # ── Core helpers ──────────────────────────────────────────────────────────────
 
-def _save_prev() -> None:
-    g = st.session_state.game
+def _save_prev(g: EcosystemAdventure) -> None:
+    """Remember g's metrics as the baseline for the change badges."""
     st.session_state.prev = {attr: getattr(g, attr) for _, attr, _, _ in METRIC_DEFS}
     for _, attr, _, _ in SUB_FN_DEFS:
         st.session_state.prev[attr] = getattr(g, attr)
@@ -247,24 +247,29 @@ def _flush() -> list[str]:
     return msgs
 
 
-def _push_undo() -> None:
-    st.session_state.undo_stack.append(
-        (copy.deepcopy(st.session_state.game), dict(st.session_state.prev))
-    )
+def _push_undo(snapshot: tuple) -> None:
+    st.session_state.undo_stack.append(snapshot)
     if len(st.session_state.undo_stack) > 30:
         st.session_state.undo_stack.pop(0)
 
 
 def _run(action_fn, *args, **kwargs) -> None:
-    _push_undo()
+    snapshot = (copy.deepcopy(game), dict(st.session_state.prev))
     game.messages.clear()
+    game.action_refused = False
     action_fn(*args, **kwargs)
+    if game.action_refused:
+        # Couldn't afford it: nothing happened, so don't use up the year or an undo.
+        # Escape "$" so Streamlit doesn't render the prices as LaTeX.
+        st.error("\n\n".join(_flush()).replace("$", "\\$"))
+        return
+    _push_undo(snapshot)
+    _save_prev(snapshot[0])  # last year's values, so the badges show real change
     if not game.game_over:
         game.simulate_year()
         game._check_end_conditions()
     st.session_state.log = _flush()
     st.session_state.submenu = None
-    _save_prev()
     _record_metrics()
     st.session_state.phase = "gameover" if game.game_over else "main"
     st.rerun()
@@ -493,13 +498,13 @@ def _trends_chart() -> None:
         ),
     ))
 
-    st.plotly_chart(fig, use_container_width=True, config=_CHART_CFG)
+    st.plotly_chart(fig, width="stretch", config=_CHART_CFG)
 
 
 # ── Action panel ──────────────────────────────────────────────────────────────
 
 def _btn(label: str, key: str, disabled: bool = False) -> bool:
-    return st.button(label, key=key, use_container_width=True, disabled=disabled)
+    return st.button(label, key=key, width="stretch", disabled=disabled)
 
 
 def _render_undo_button() -> None:
@@ -514,7 +519,7 @@ def _render_undo_button() -> None:
     else:
         label = "↩️ Undo  (none left)"
 
-    if st.button(label, key="undo", use_container_width=True, disabled=not can_undo):
+    if st.button(label, key="undo", width="stretch", disabled=not can_undo):
         game_snap, prev_snap = stack.pop()
         st.session_state.game  = game_snap
         st.session_state.prev  = prev_snap
@@ -827,7 +832,7 @@ def _page_intro() -> None:
             unsafe_allow_html=True,
         )
         if st.button("✓ Long history selected" if long_sel else "Select Long history →",
-                     key="sel_long", use_container_width=True,
+                     key="sel_long", width="stretch",
                      type="primary" if long_sel else "secondary"):
             st.session_state.intro_history = "long"
             st.rerun()
@@ -852,7 +857,7 @@ def _page_intro() -> None:
             unsafe_allow_html=True,
         )
         if st.button("✓ Short history selected" if short_sel else "Select Short history →",
-                     key="sel_short", use_container_width=True,
+                     key="sel_short", width="stretch",
                      type="primary" if short_sel else "secondary"):
             st.session_state.intro_history = "short"
             st.rerun()
@@ -913,7 +918,7 @@ def _page_intro() -> None:
             unsafe_allow_html=True,
         )
         if st.button("✓ Easy selected" if easy_sel else "Select Easy →",
-                     key="sel_easy", use_container_width=True,
+                     key="sel_easy", width="stretch",
                      type="primary" if easy_sel else "secondary"):
             st.session_state.intro_difficulty = "easy"
             st.rerun()
@@ -936,13 +941,13 @@ def _page_intro() -> None:
             unsafe_allow_html=True,
         )
         if st.button("✓ Hard selected" if hard_sel else "Select Hard →",
-                     key="sel_hard", use_container_width=True,
+                     key="sel_hard", width="stretch",
                      type="primary" if hard_sel else "secondary"):
             st.session_state.intro_difficulty = "hard"
             st.rerun()
 
     st.markdown("<br>", unsafe_allow_html=True)
-    if st.button("🌱 Start Game", type="primary", use_container_width=True):
+    if st.button("🌱 Start Game", type="primary", width="stretch"):
         g = EcosystemAdventure()
         g.headless        = True
         g.hard_mode       = st.session_state.intro_difficulty == "hard"
@@ -953,7 +958,7 @@ def _page_intro() -> None:
         st.session_state.undo_stack      = []
         st.session_state.undos_remaining = 3 if g.hard_mode else None
         st.session_state.metric_history  = []
-        _save_prev()
+        st.session_state.prev            = {}  # no change to show in year 1
         _record_metrics()  # record initial state at year 0
         st.rerun()
 
@@ -1111,7 +1116,7 @@ def _page_gameover() -> None:
                     zeroline=False,
                 ),
             ))
-            st.plotly_chart(fig_ts, use_container_width=True, config=_CHART_CFG)
+            st.plotly_chart(fig_ts, width="stretch", config=_CHART_CFG)
 
         # ── Sub-function final bar chart ───────────────────────────────────────
         st.markdown(
@@ -1148,7 +1153,7 @@ def _page_gameover() -> None:
         )
         lay["font"] = dict(size=13, color="#1f2937")
         fig_sub.update_layout(**lay)
-        st.plotly_chart(fig_sub, use_container_width=True, config=_CHART_CFG)
+        st.plotly_chart(fig_sub, width="stretch", config=_CHART_CFG)
 
         # ── Sub-function trajectory over time ──────────────────────────────────
         if len(history) >= 2:
@@ -1183,10 +1188,10 @@ def _page_gameover() -> None:
                     zeroline=False,
                 ),
             ))
-            st.plotly_chart(fig_fn, use_container_width=True, config=_CHART_CFG)
+            st.plotly_chart(fig_fn, width="stretch", config=_CHART_CFG)
 
     st.divider()
-    if st.button("🌱 Play Again", type="primary", use_container_width=True):
+    if st.button("🌱 Play Again", type="primary", width="stretch"):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
         st.rerun()

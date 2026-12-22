@@ -1,2 +1,3 @@
-streamlit>=1.35
-plotly>=5.18
+# Pinned to tested versions so an upstream release cannot break the live app.
+streamlit==1.69.0
+plotly==7.2.0
