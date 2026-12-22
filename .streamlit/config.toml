@@ -1,0 +1,10 @@
+# Always use the light theme: the app draws its own light cards and charts.
+[theme]
+base = "light"
+primaryColor = "#2d6a4f"
+backgroundColor = "#f4f6f4"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1f2937"
+linkColor = "#1b4332"
+borderColor = "#d1d5db"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"

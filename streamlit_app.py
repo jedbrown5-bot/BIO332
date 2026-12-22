@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import random
+
 import streamlit as st
 
-from ecosystem_game import EcosystemAdventure, GRAZABLE_INVASIVE_EFFECTS, State
+from ecosystem_game import EcosystemAdventure, GRAZABLE_INVASIVE_EFFECTS, Option, State
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -24,7 +26,8 @@ def _init_state() -> None:
         "submenu":          None,      # None | grazing | shrubs | reseed | invasive | inv_target
         "log":              [],        # messages from the last completed turn
         "prev":             {},        # metric values from the previous year (for delta display)
-        "undo_stack":       [],        # list of (game_snapshot, prev_snapshot) pairs
+        "undo_stack":       [],        # list of (game, prev metrics, random state) snapshots
+        "replay_rng":       None,      # random state to reuse after an undo
         "undos_remaining":  None,      # None = unlimited (easy); int countdown (hard)
     }
     for k, v in defaults.items():
@@ -93,15 +96,18 @@ def _push_undo(snapshot: tuple) -> None:
 
 def _run(action_fn, *args, **kwargs) -> None:
     """Call a management action, simulate the year, collect messages, rerun."""
-    snapshot = (copy.deepcopy(game), dict(st.session_state.prev))
-    game.messages.clear()
-    game.action_refused = False
+    # After an undo, replay the same luck so undo can't re-roll a decision.
+    if st.session_state.replay_rng is not None:
+        random.setstate(st.session_state.replay_rng)
+    snapshot = (copy.deepcopy(game), dict(st.session_state.prev), random.getstate())
+    game.begin_turn()
     action_fn(*args, **kwargs)
     if game.action_refused:
-        # Couldn't afford it: nothing happened, so don't use up the year or an undo.
+        # Nothing happened, so don't use up the year or an undo.
         # Escape "$" so Streamlit doesn't render the prices as LaTeX.
         st.error("\n\n".join(_flush()).replace("$", "\\$"))
         return
+    st.session_state.replay_rng = None
     _push_undo(snapshot)
     _save_prev(snapshot[0])  # last year's values, so the badges show real change
     if not game.game_over:
@@ -218,6 +224,14 @@ def _btn(label: str, key: str, disabled: bool = False) -> bool:
     return st.button(label, key=key, width="stretch", disabled=disabled)
 
 
+def _option_button(opt: Option, key: str, disabled: bool = False) -> bool:
+    """One menu entry from the engine: button, then its one-line effect."""
+    price = f" (${opt.cost})" if opt.cost and game.hard_mode else ""
+    clicked = _btn(f"{opt.label}{price}", key, disabled=disabled)
+    st.caption(opt.note)
+    return clicked
+
+
 def _render_undo_button() -> None:
     stack = st.session_state.undo_stack
     remaining = st.session_state.undos_remaining  # None = unlimited
@@ -231,7 +245,8 @@ def _render_undo_button() -> None:
         label = "↩️ Undo  (none left)"
 
     if st.button(label, key="undo", width="stretch", disabled=not can_undo):
-        game_snap, prev_snap = stack.pop()
+        game_snap, prev_snap, rng_snap = stack.pop()
+        st.session_state.replay_rng = rng_snap
         st.session_state.game = game_snap
         st.session_state.prev = prev_snap
         if remaining is not None:
@@ -248,7 +263,7 @@ def _render_main_menu() -> None:
     cost = lambda c: f" (${c})" if game.hard_mode else ""
 
     # ── Fire actions ──────────────────────────────────────────────────────────
-    if _btn(f"🔥 Prescribed Burn{cost(30)}", "burn"):
+    if _btn(f"🔥 Prescribed Burn{cost(game.BURN_COST)}", "burn"):
         _run(game.conduct_prescribed_burn)
 
     _render_cultural_burn_button()
@@ -272,7 +287,7 @@ def _render_main_menu() -> None:
 
     st.divider()
 
-    if _btn("⏭️ Do Nothing (advance year)", "nothing"):
+    if _btn("👀 Rest and monitor (advance one year)", "nothing"):
         _run(game.do_nothing)
 
     st.divider()
@@ -281,28 +296,22 @@ def _render_main_menu() -> None:
 
 
 def _render_cultural_burn_button() -> None:
-    """Show invest button (with progress) or cultural burn button once established."""
+    """Show the support button (with progress), or the burn button once established."""
     g = game
     cost = lambda c: f" (${c})" if g.hard_mode else ""
 
     if g._cultural_burn_ready:
-        if _btn(f"🌀 Cultural Burn{cost(15)}", "cburn"):
+        reason = g.cultural_burn_block_reason()
+        if _btn(f"🌀 Invite the Traditional Owner team to burn{cost(g.CULTURAL_BURN_COST)}",
+                "cburn", disabled=bool(reason)):
             _run(g.conduct_cultural_burn)
+        if reason:
+            st.caption(f"The team advises waiting. {reason}")
     else:
-        yr = g.cultural_burn_years
-        if yr == 0:
-            label = f"🤝 Begin Cultural Burning Partnership{cost(20)}"
-        else:
-            label = f"🤝 Invest: Cultural Burning ({yr}/3 yrs){cost(20)}"
-        if _btn(label, "cburn_invest"):
+        progress = f"{g.cultural_burn_years}/{g.CULTURAL_YEARS_NEEDED} yrs"
+        if _btn(f"🤝 Support a Traditional Owner-led fire program ({progress})"
+                f"{cost(g.CULTURAL_INVEST_COST)}", "cburn_invest"):
             _run(g.invest_cultural_burning)
-        # Progress indicator
-        if yr > 0:
-            st.markdown(
-                f"<div style='font-size:0.78rem;color:#6b7280;padding:2px 6px;"
-                f"margin-bottom:4px;'>Partnership progress: {'●' * yr}{'○' * (3 - yr)} {yr}/3</div>",
-                unsafe_allow_html=True,
-            )
 
 
 def _back_btn(target: str | None = None) -> None:
@@ -315,18 +324,9 @@ def _render_grazing_menu() -> None:
     st.subheader("Adjust Grazing Pressure")
     st.caption(f"Current: {game.grazing_pressure:.1f}%")
 
-    options = [
-        (1, "Remove all livestock (0%)",    0),
-        (2, "Light grazing (20%)",           0),
-        (3, "Moderate grazing (40%)",        0),
-        (4, "Heavy grazing (60%)",           0),
-        (5, "Very heavy grazing (80%)",      0),
-        (6, "Rotational grazing system",    25),
-    ]
-    for idx, label, cost in options:
-        cost_str = f" (${cost})" if cost and game.hard_mode else ""
-        if _btn(f"{label}{cost_str}", f"g{idx}"):
-            _run(game.adjust_grazing, choice=idx)
+    for opt in game.GRAZING_OPTIONS:
+        if _option_button(opt, f"g{opt.choice}"):
+            _run(game.adjust_grazing, choice=opt.choice)
 
     _back_btn()
 
@@ -334,16 +334,9 @@ def _render_grazing_menu() -> None:
 def _render_shrubs_menu() -> None:
     st.subheader("Remove Shrubs")
 
-    options = [
-        (1, "Selective hand removal  (−10%)",  10),
-        (2, "Mechanical clearing     (−30%)",  25),
-        (3, "Herbicide application   (−50%)",  35),
-        (4, "Integrated management",           45),
-    ]
-    for idx, label, cost in options:
-        cost_str = f" (${cost})" if game.hard_mode else ""
-        if _btn(f"{label}{cost_str}", f"s{idx}"):
-            _run(game.remove_shrubs, choice=idx)
+    for opt in game.SHRUB_OPTIONS:
+        if _option_button(opt, f"s{opt.choice}"):
+            _run(game.remove_shrubs, choice=opt.choice)
 
     _back_btn()
 
@@ -351,16 +344,9 @@ def _render_shrubs_menu() -> None:
 def _render_reseed_menu() -> None:
     st.subheader("Reseed Native Grasses")
 
-    options = [
-        (1, "Minimal reseeding   (+10%)",   15),
-        (2, "Moderate reseeding  (+25%)",   30),
-        (3, "Intensive reseeding (+40%)",   50),
-        (4, "Experimental native seed mix", 40),
-    ]
-    for idx, label, cost in options:
-        cost_str = f" (${cost})" if game.hard_mode else ""
-        if _btn(f"{label}{cost_str}", f"r{idx}"):
-            _run(game.reseed_grasses, choice=idx)
+    for opt in game.RESEED_OPTIONS:
+        if _option_button(opt, f"r{opt.choice}"):
+            _run(game.reseed_grasses, choice=opt.choice)
 
     _back_btn()
 
@@ -370,28 +356,17 @@ def _render_invasive_menu() -> None:
 
     grazable = any(sp.effect in GRAZABLE_INVASIVE_EFFECTS for sp in game.invasive_species)
 
-    options = [
-        (1, "Targeted removal",              25),
-        (2, "Biocontrol introduction",       40),
-        (3, "Comprehensive management",      50),
-        (4, "Targeted/conservation grazing", 30, not grazable),
-    ]
-    for row in options:
-        idx, label, cost = row[0], row[1], row[2]
-        disabled = row[3] if len(row) > 3 else False
-        cost_str = f" (${cost})" if game.hard_mode else ""
-
-        if idx == 1:
-            # Targeted removal needs a species picker — go to sub-sub-menu
-            if _btn(f"{label}{cost_str}", f"i{idx}", disabled=disabled):
+    for opt in game.INVASIVE_OPTIONS:
+        disabled = opt.choice == 4 and not grazable
+        if _option_button(opt, f"i{opt.choice}", disabled=disabled):
+            if opt.choice == 1:
+                # Targeted removal needs a species picker — go to sub-sub-menu
                 st.session_state.submenu = "inv_target"
                 st.rerun()
-        else:
-            if _btn(f"{label}{cost_str}", f"i{idx}", disabled=disabled):
-                _run(game.manage_invasive_species, choice=idx)
+            _run(game.manage_invasive_species, choice=opt.choice)
 
     if not grazable:
-        st.caption("Grazing option disabled — no palatable invaders currently present.")
+        st.caption("Goats and sheep will not control the weeds present.")
 
     _back_btn()
 
@@ -441,9 +416,12 @@ def _page_intro() -> None:
     st.title("🌿 Ecosystem Management")
     st.subheader("State & Transition Adventure")
 
-    st.markdown("""
-    You are managing a grassland ecosystem that can exist in **multiple stable states**.
-    Your goal: restore and maintain a healthy grassland over **30 years**.
+    length = EcosystemAdventure.GAME_LENGTH
+    st.markdown(f"""
+    You are managing a degraded grassland that shrubs have taken over. The land can sit
+    in different states that are hard to reverse.
+    Your goal: restore a healthy grassland and keep it until **year {length}**. You choose
+    one action a year, {length - 1} in all.
 
     The grass community is tracked in three dimensions:
     | Dimension | What it measures |
@@ -452,9 +430,8 @@ def _page_intro() -> None:
     | **Biomass** | Standing crop and litter — the fire fuel load |
     | **Diversity** | Species richness of the grass community |
 
-    Productive grassland with no disturbance accumulates biomass, which suppresses
-    diversity and ecosystem function.  Both **fire** and **appropriate grazing**
-    are needed to keep the system open and diverse.
+    Without **fire**, thatch builds up, smaller species are shaded out and shrubs return.
+    **Light grazing** thins the thatch but does not stop the shrubs.
 
     **Ecosystem function** is the composite of three sub-processes that respond
     differently to your decisions:
@@ -466,9 +443,10 @@ def _page_intro() -> None:
 
     Soil is the **limiting factor**: degraded soil caps how high productivity and
     hydrology can climb, no matter how much grass you have. Some interventions
-    (like herbicide) damage soil — be careful what you reach for.
+    (herbicide and machinery) damage soil — be careful what you reach for.
 
-    > ⚠️ You begin in a **degraded, shrub-encroached state** — restoration is the challenge.
+    You can also support a **Traditional Owner-led fire program**. It takes {EcosystemAdventure.CULTURAL_YEARS_NEEDED} years of
+    support to establish, and its team then decides when the land is ready to burn.
     """)
 
     st.divider()
@@ -482,24 +460,25 @@ def _page_intro() -> None:
     with col_l:
         st.success("""
         **🌍 Long evolutionary history**
-        *(African savanna, Eurasian steppe, Pampas)*
-        - Native grasses co-evolved with large herbivores
-        - Two species pools: grazing-adapted + grazing-tolerant
-        - Moderate grazing can *increase* diversity
-        - Overgrazing is **reversible** — reduce pressure, system recovers
-        - Soil stability partly decoupled from cover
-        - Lower invasion risk
+        *(Eurasian steppe, North American Great Plains)*
+        - Grasses evolved with large hoofed grazers
+        - Light to moderate grazing can lift diversity
+        - Moderate overgrazing reverses if land is **rested early and burnt regularly**
+        - Lower weed risk
         """)
     with col_r:
         st.error("""
         **🦘 Short evolutionary history**
-        *(Australia, New Zealand, pre-colonial Americas)*
-        - Native plants have no evolved grazing defences
-        - No pre-adapted species pool — any sustained overgrazing hurts
-        - State transitions are **irreversible** — thresholds are real
-        - Soil collapses rapidly when cover is lost
-        - Higher invasion risk (introduced grazers' weeds are competitive)
+        *(Australia, New Zealand, North American Great Basin)*
+        - No hard-hoofed livestock until recently, though Australia's grasses evolved
+          with kangaroos
+        - Few defences against sustained heavy stocking
+        - Removing livestock does not reverse changes: they need **active restoration**
+        - Higher weed risk
         """)
+
+    st.caption("Rainfall matters too: this site is moderately wet, and in dry country "
+               "recovery is slower and light grazing helps less.")
 
     history = st.radio(
         "Evolutionary grazing history",
@@ -515,6 +494,7 @@ def _page_intro() -> None:
         **Easy mode**
         - Field observations and ecologist tips
         - No budget constraint
+        - Unlimited undo
         - Focus on the ecology
         """)
     with col2:
@@ -523,7 +503,8 @@ def _page_intro() -> None:
         - No hints
         - Tight management budget (start ${EcosystemAdventure.STARTING_BUDGET},
           +${EcosystemAdventure.ANNUAL_BUDGET}/yr)
-        - Every dollar matters
+        - Only 3 undos
+        - Much tougher on short-history land than on long-history land
         """)
 
     difficulty = st.radio("Choose difficulty", ["Easy", "Hard"], horizontal=True)
@@ -537,6 +518,7 @@ def _page_intro() -> None:
         st.session_state.log              = []
         st.session_state.phase            = "main"
         st.session_state.undo_stack       = []
+        st.session_state.replay_rng       = None
         st.session_state.undos_remaining  = 3 if g.hard_mode else None
         st.session_state.prev            = {}  # no change to show in year 1
         st.rerun()
@@ -566,24 +548,14 @@ def _page_main() -> None:
 
 
 def _page_gameover() -> None:
-    if game.year >= game.GAME_LENGTH:
+    result = game.outcome()
+    if result["success"] and game._compute_score() >= 100:
         st.balloons()
-        st.title("🎉 Congratulations — 30 years managed!")
-    else:
-        st.title("💀 Ecosystem Collapsed")
-        st.error("Ecosystem function reached zero. The land can no longer support its community.")
+    st.title(f"{STATE_COLOUR[game.current_state]} {result['title']}")
+    st.markdown(result["detail"])
 
-    endings = {
-        State.GRASSLAND:  ("🌿 GRASSLAND maintained",
-                           "The grass–fire feedback loop is intact and functioning."),
-        State.TRANSITION: ("⚠️ TRANSITION state at end",
-                           "The ecosystem is neither fully grass nor shrub dominated."),
-        State.SHRUBLAND:  ("🌳 SHRUBLAND — woody plants dominate",
-                           "Shrubs have established a positive feedback that is hard to reverse."),
-    }
-    headline, detail = endings[game.current_state]
-    st.subheader(headline)
-    st.markdown(detail)
+    for line in game.debrief():
+        st.markdown(f"- {line}")
 
     st.divider()
 
@@ -635,7 +607,9 @@ def _page_gameover() -> None:
         score = game._compute_score()
         st.subheader(f"Final Score: {score} / 200")
         _score_bar(score)
-        st.markdown(f"**{game._rating(score)}**")
+        st.caption("Points above 200 are not counted.")
+        if not result["collapsed"]:
+            st.markdown(f"**{game._rating(score)}**")
 
         st.divider()
         if game.history:
@@ -644,6 +618,7 @@ def _page_gameover() -> None:
                 st.markdown(h)
 
     st.divider()
+    _render_undo_button()
     if st.button("🌱 Play Again", type="primary", width="stretch"):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
